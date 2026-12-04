@@ -478,7 +478,7 @@ artifacts:
   - id: REQ-TECHEM-002
     type: requirement
     title: Techem monthly reports uploaded and explained
-    status: implemented
+    status: verified
     release: v0.6.0
     description: >
       The Heizung page takes one or more Techem "Verbrauchsinfo" PDFs (drop or
