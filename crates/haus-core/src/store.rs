@@ -30,6 +30,10 @@ const SERIES_META: TableDefinition<u32, &str> = TableDefinition::new("series_met
 /// POINTS. Lets `compare` check what haus itself received (REQ-RETIRE-001):
 /// imported points would otherwise match themselves.
 const LIVE: TableDefinition<(u32, i64), f64> = TableDefinition::new("live_points");
+/// Small records that are not time series, by key, as JSON: the Techem
+/// months and the monthly climate (REQ-TECHEM-002). An older haus ignores
+/// the table, so a rollback keeps working.
+const NOTES: TableDefinition<&str, &str> = TableDefinition::new("notes");
 
 /// Page cache used when none is given. redb's own default is 1 GiB, more than
 /// the whole service may use on a small host (REQ-RES-001).
@@ -214,8 +218,37 @@ impl Store {
         tx.open_table(SERIES_INDEX)?;
         tx.open_table(SERIES_META)?;
         tx.open_table(LIVE)?;
+        tx.open_table(NOTES)?;
         tx.commit()?;
         Ok(Self { db })
+    }
+
+    /// The notes whose key starts with `prefix`, by key.
+    pub fn notes(&self, prefix: &str) -> StoreResult<Vec<(String, String)>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(NOTES)?;
+        let mut out = Vec::new();
+        for row in table.range(prefix..)? {
+            let (k, v) = row?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            out.push((k.value().to_string(), v.value().to_string()));
+        }
+        Ok(out)
+    }
+
+    /// Store notes in one transaction, replacing those with the same key.
+    pub fn set_notes(&self, notes: &[(String, String)]) -> StoreResult<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(NOTES)?;
+            for (k, v) in notes {
+                table.insert(k.as_str(), v.as_str())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The id of `key`, if the series exists.
@@ -613,5 +646,28 @@ mod tests {
         assert_eq!(altered.changed, 1);
         assert_eq!(store.count(a, i64::MIN, i64::MAX).unwrap(), 5);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn notes_are_kept_by_key_and_prefix() {
+        let st = Store::open(tmp("notes")).unwrap();
+        st.set_notes(&[
+            ("techem/2026-11".into(), "a".into()),
+            ("techem/2026-10".into(), "b".into()),
+            ("climate/2026-11".into(), "c".into()),
+        ])
+        .unwrap();
+        st.set_notes(&[("techem/2026-11".into(), "a2".into())])
+            .unwrap();
+        let t = st.notes("techem/").unwrap();
+        assert_eq!(
+            t,
+            vec![
+                ("techem/2026-10".into(), "b".into()),
+                ("techem/2026-11".into(), "a2".into())
+            ]
+        );
+        assert_eq!(st.notes("climate/").unwrap().len(), 1);
+        assert!(st.notes("none/").unwrap().is_empty());
     }
 }

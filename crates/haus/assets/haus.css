@@ -175,7 +175,13 @@ html.house-max, html.house-max body { overflow: hidden; }
 .chart.scatter { max-width: 480px; }
 .heizung h2 { margin-top: 1.5rem; }
 .note { color: var(--dim); font-size: .85rem; margin-top: 1rem; }
-table.heat { display: block; overflow-x: auto; }
+table.heat, table.techem { display: block; overflow-x: auto; }
+form.upload { margin: .5rem 0; }
+/* The file input covers the whole field, so a drop anywhere on it lands in the input. */
+form.upload label { position: relative; display: inline-block; padding: 1rem 1.25rem; border: 2px dashed var(--dim); border-radius: 8px; }
+form.upload label:hover, form.upload label:focus-within { border-color: var(--accent); }
+form.upload input[type=file] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.notice { padding: .5rem .75rem; border-left: 3px solid var(--accent); background: var(--surface); }
 
 /* Motion pattern: weekday × hour */
 .pattern { overflow-x: auto; }

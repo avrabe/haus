@@ -12,6 +12,7 @@ mod import_cmd;
 mod loxone;
 mod sse;
 mod state;
+mod techem;
 mod weather;
 mod websocket;
 mod wmbus;
@@ -361,7 +362,12 @@ async fn run() -> anyhow::Result<()> {
         .route("/status", get(dashboard::status_page))
         .route("/api/warnings", get(dashboard::warnings_api))
         .route("/house", get(house_view::house_page))
-        .route("/heizung", get(heating_page::heizung_page))
+        .route(
+            "/heizung",
+            get(heating_page::heizung_page)
+                .post(techem::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(techem::MAX_BODY)),
+        )
         .route("/api/house", get(house_view::house_api))
         .route("/api/weather", get(weather::weather_api))
         .route("/static/{name}", get(dashboard::static_file))
@@ -399,6 +405,7 @@ async fn run() -> anyhow::Result<()> {
             p.lon
         );
         tokio::spawn(weather::run(p));
+        tokio::spawn(techem::run_climate(state.clone(), p));
     }
 
     if let Some(cfg) = loxone {

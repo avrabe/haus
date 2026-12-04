@@ -13,7 +13,7 @@ path = "src/main.rs"
 haus-core = { path = "../haus-core" }
 
 # Web framework
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 
@@ -37,6 +37,8 @@ anyhow = "1.0"
 fastrand = "2.0"
 tokio-stream = { version = "0.1", features = ["sync"] }
 bytes = "1.9"
+# Techem Verbrauchsinfo PDFs: text with positions (REQ-TECHEM-002, DD-029)
+pdf-extract = "0.9"
 
 [dev-dependencies]
 sha2 = "0.10"

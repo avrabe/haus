@@ -475,6 +475,29 @@ artifacts:
       - type: constraint-satisfies
         target: SC-007
 
+  - id: REQ-TECHEM-002
+    type: requirement
+    title: Techem monthly reports uploaded and explained
+    status: implemented
+    release: v0.6.0
+    description: >
+      The Heizung page takes one or more Techem "Verbrauchsinfo" PDFs (drop or
+      choose) and keeps per month the heating kWh, the allocator units, the
+      hot-water kWh and m3. A later report's value for a month replaces an
+      earlier one, since Techem corrects months afterwards; a value a report
+      leaves out never erases one. Only these numbers are stored, never the
+      PDF or the names and address on it. Each month is shown with what
+      explains it: the outside temperature and heating degree days (G20/15)
+      from Open-Meteo's archive at the rounded weather place, kWh per degree
+      day, the units haus read from the allocators itself, and Techem's
+      hot-water factor (kWh per m3). A post from another site is refused.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-HEAT-001
+
   - id: REQ-TECHEM-001
     type: requirement
     title: Monthly consumption from the Techem tenant portal
