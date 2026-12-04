@@ -290,6 +290,7 @@ fn warn_icon(k: Kind) -> &'static str {
         Kind::SensorStuck => "⏸️",
         Kind::BatteryLow => "🔋",
         Kind::HeatingAnomaly => "♨️",
+        Kind::RadiatorCold => "🧊",
     }
 }
 

@@ -36,6 +36,16 @@ pub struct Thresholds {
     /// stuck (a sensor that stopped sending, e.g. an empty battery: the
     /// Miniserver keeps repeating its last value).
     pub stuck_hours: f64,
+    /// Cold radiator: a radiator never warmer than this, °C, …
+    pub radiator_cold_c: f64,
+    /// … for this many days …
+    pub radiator_days: f64,
+    /// … while another radiator of the house reached this, °C (the heating
+    /// delivered hot water) …
+    pub radiator_warm_c: f64,
+    /// … and, where the room has a valve, it was open at or above
+    /// `valve_open_pct` for at least this share of the time, %.
+    pub radiator_valve_share_pct: f64,
 }
 
 impl Default for Thresholds {
@@ -52,6 +62,10 @@ impl Default for Thresholds {
             valve_hours: 2.0,
             valve_min_rise_k: 0.3,
             stuck_hours: 72.0,
+            radiator_cold_c: 25.0,
+            radiator_days: 7.0,
+            radiator_warm_c: 35.0,
+            radiator_valve_share_pct: 50.0,
         }
     }
 }
@@ -68,6 +82,8 @@ pub struct RoomSettings {
     pub mould_rh: Option<f64>,
     pub cold_c: Option<f64>,
     pub warm_c: Option<f64>,
+    /// Radiators here are off on purpose: no cold-radiator warning.
+    pub unheated: bool,
 }
 
 /// The HAUS_WARNINGS file.
@@ -112,6 +128,7 @@ pub enum Kind {
     SourceDown,
     BatteryLow,
     HeatingAnomaly,
+    RadiatorCold,
 }
 
 impl Kind {
@@ -159,7 +176,8 @@ impl Kind {
             | Kind::SensorStuck
             | Kind::SourceDown
             | Kind::BatteryLow
-            | Kind::HeatingAnomaly => Severity::Alarm,
+            | Kind::HeatingAnomaly
+            | Kind::RadiatorCold => Severity::Alarm,
         }
     }
 }
@@ -226,6 +244,9 @@ pub fn window_ms(cfg: &WarnConfig, meta: &SeriesMeta) -> i64 {
     if can_stick(meta) {
         h = h.max(cfg.defaults.stuck_hours);
     }
+    if is_radiator(meta) || meta.quantity == Quantity::ValvePosition {
+        h = h.max(cfg.defaults.radiator_days * 24.0);
+    }
     ((h + 1.0) * 3_600_000.0) as i64
 }
 
@@ -256,6 +277,50 @@ fn stuck_since(s: &SeriesData, now_ms: i64, hours: f64) -> Option<i64> {
         since = Some(*t);
     }
     since
+}
+
+/// A heat cost allocator's radiator surface temperature.
+fn is_radiator(m: &SeriesMeta) -> bool {
+    m.key.source == Source::Wmbus && m.key.field == "temp_radiator_c"
+}
+
+/// The highest value of `points` from `from` on, counting the value standing
+/// at `from`; None unless the points reach back to `from`.
+fn max_since(points: &[(i64, f64)], from: i64) -> Option<f64> {
+    let standing = points.iter().rev().find(|(t, _)| *t <= from)?;
+    Some(
+        points
+            .iter()
+            .filter(|(t, _)| *t > from)
+            .map(|(_, v)| *v)
+            .fold(standing.1, f64::max),
+    )
+}
+
+/// The share of the time from `from` to `now` that `points` held `ok`, 0..1;
+/// None unless the points reach back to `from`.
+fn share_since(
+    points: &[(i64, f64)],
+    from: i64,
+    now: i64,
+    ok: impl Fn(f64) -> bool,
+) -> Option<f64> {
+    let standing = points.iter().rev().find(|(t, _)| *t <= from)?;
+    let mut steps = vec![(from, standing.1)];
+    steps.extend(
+        points
+            .iter()
+            .filter(|(t, _)| *t > from && *t <= now)
+            .copied(),
+    );
+    let mut held = 0i64;
+    for (i, (t, v)) in steps.iter().enumerate() {
+        let end = steps.get(i + 1).map_or(now, |n| n.0);
+        if ok(*v) {
+            held += end - t;
+        }
+    }
+    Some(held as f64 / (now - from).max(1) as f64)
 }
 
 fn room_of(m: &SeriesMeta) -> &str {
@@ -417,6 +482,13 @@ pub fn evaluate(
             });
         }
     }
+    // Cold radiators: did any radiator of the house get hot in the window?
+    let radiator_from = now_ms - (d.radiator_days * 86_400_000.0) as i64;
+    let hottest = series
+        .iter()
+        .filter(|s| s.followed && is_radiator(&s.meta))
+        .filter_map(|s| max_since(&s.recent, radiator_from).map(|v| (v, s)))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     let mut rooms: BTreeMap<&str, Vec<&SeriesData>> = BTreeMap::new();
     for s in series.iter().filter(|s| s.followed) {
         rooms.entry(room_of(&s.meta)).or_default().push(s);
@@ -587,6 +659,56 @@ pub fn evaluate(
                 }
             }
         }
+        // Cold radiator: never warm all window while the heating delivered
+        // hot water elsewhere, and the room's valve (if it has one) open.
+        let Some((hot, hot_s)) = hottest.filter(|(v, _)| *v >= d.radiator_warm_c) else {
+            continue;
+        };
+        if rs.unheated || rs.frost_c.is_some() {
+            continue;
+        }
+        let room_valves: Vec<&&SeriesData> = ss
+            .iter()
+            .filter(|s| s.meta.quantity == Quantity::ValvePosition)
+            .collect();
+        let valve_share = room_valves
+            .iter()
+            .filter_map(|v| {
+                share_since(&v.recent, radiator_from, now_ms, |x| x >= d.valve_open_pct)
+            })
+            .fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
+        if !room_valves.is_empty()
+            && valve_share.is_none_or(|x| x * 100.0 < d.radiator_valve_share_pct)
+        {
+            continue;
+        }
+        for r in ss.iter().filter(|s| is_radiator(&s.meta)) {
+            if std::ptr::eq(*r, hot_s) {
+                continue;
+            }
+            let Some(max) = max_since(&r.recent, radiator_from) else {
+                continue;
+            };
+            if max >= d.radiator_cold_c {
+                continue;
+            }
+            let valve = match valve_share {
+                Some(x) => format!(", the room's valve open {:.0} % of the time", x * 100.0),
+                None => String::new(),
+            };
+            let mut ids = vec![r.id];
+            ids.extend(room_valves.iter().map(|v| v.id));
+            out.push(Warning {
+                kind: Kind::RadiatorCold,
+                room: room.to_string(),
+                series: ids,
+                message: format!(
+                    "{} never above {max:.1} °C in {} days while {} reached {hot:.1} °C{valve}: check its valve (stuck pin), the lockshield or air",
+                    r.meta.name, d.radiator_days, hot_s.meta.name
+                ),
+                since_ms: Some(radiator_from),
+            });
+        }
     }
     out.sort_by(|a, b| (a.kind, &a.room).cmp(&(b.kind, &b.room)));
     out
@@ -656,6 +778,7 @@ mod tests {
             Kind::SourceDown,
             Kind::BatteryLow,
             Kind::HeatingAnomaly,
+            Kind::RadiatorCold,
         ] {
             assert_eq!(k.severity(), Severity::Alarm, "{k:?}");
         }
@@ -1011,6 +1134,110 @@ mod tests {
             .any(|w| w.kind == Kind::BatteryLow && w.message.contains("15.00%")));
     }
 
+    const D: i64 = 24 * H;
+
+    /// An allocator's radiator temperature, hourly for 8 days at `c` °C.
+    fn radiator(id: u32, room: &str, c: f64) -> SeriesData {
+        let pts: Vec<(i64, f64)> = (0..=8 * 24).map(|h| (NOW - 8 * D + h * H, c)).collect();
+        let mut r = s(
+            id,
+            Source::Wmbus,
+            Quantity::Temperature,
+            &format!("Heizkörper {room}"),
+            room,
+            "°C",
+            &pts,
+        );
+        r.meta.key.field = "temp_radiator_c".into();
+        r
+    }
+
+    fn radiator_cold(w: &[Warning]) -> Vec<(String, Vec<u32>)> {
+        w.iter()
+            .filter(|w| w.kind == Kind::RadiatorCold)
+            .map(|w| (w.room.clone(), w.series.clone()))
+            .collect()
+    }
+
+    // rivet: verifies REQ-WARN-008
+    #[test]
+    fn a_radiator_cold_all_week_while_others_heat_is_warned() {
+        let cfg = WarnConfig::default();
+        let up = [(Source::Wmbus, true)];
+        let hot = radiator(1, "Zimmer", 59.0);
+        let cold = radiator(2, "Bad", 19.5);
+        let w = evaluate(&[hot.clone(), cold.clone()], &up, NOW, &cfg);
+        assert_eq!(radiator_cold(&w), vec![("Bad".to_string(), vec![2])]);
+        let m = &w
+            .iter()
+            .find(|w| w.kind == Kind::RadiatorCold)
+            .unwrap()
+            .message;
+        assert!(
+            m.contains("never above 19.5 °C in 7 days while Heizkörper Zimmer reached 59.0 °C"),
+            "{m}"
+        );
+        // One warm hour in the week: not cold.
+        let mut warmed = cold.clone();
+        warmed.recent[100].1 = 30.0;
+        assert!(radiator_cold(&evaluate(&[hot.clone(), warmed], &up, NOW, &cfg)).is_empty());
+        // Summer: no radiator got hot, so nothing to compare.
+        let mild = radiator(1, "Zimmer", 30.0);
+        assert!(radiator_cold(&evaluate(&[mild, cold.clone()], &up, NOW, &cfg)).is_empty());
+        // Readings for less than the whole week: not judged yet.
+        let mut short = cold.clone();
+        short.recent.retain(|(t, _)| *t > NOW - 5 * D);
+        assert!(radiator_cold(&evaluate(&[hot.clone(), short], &up, NOW, &cfg)).is_empty());
+        // A room whose radiators are off on purpose.
+        let mut off = cfg.clone();
+        off.rooms.insert(
+            "Bad".into(),
+            RoomSettings {
+                unheated: true,
+                ..Default::default()
+            },
+        );
+        assert!(radiator_cold(&evaluate(&[hot, cold], &up, NOW, &off)).is_empty());
+    }
+
+    // rivet: verifies REQ-WARN-008
+    #[test]
+    fn with_a_valve_the_radiator_counts_only_while_it_was_open() {
+        let cfg = WarnConfig::default();
+        let up = [(Source::Wmbus, true), (Source::Loxone, true)];
+        let hot = radiator(1, "Zimmer", 59.0);
+        let cold = radiator(2, "Bad", 19.5);
+        // Open at 80 % for the last 6 of 7 days.
+        let open = s(
+            3,
+            Source::Loxone,
+            Quantity::ValvePosition,
+            "Stellantrieb",
+            "Bad",
+            "%",
+            &[(NOW - 8 * D, 0.0), (NOW - 6 * D, 80.0)],
+        );
+        let w = evaluate(&[hot.clone(), cold.clone(), open], &up, NOW, &cfg);
+        assert_eq!(radiator_cold(&w), vec![("Bad".to_string(), vec![2, 3])]);
+        let m = &w
+            .iter()
+            .find(|w| w.kind == Kind::RadiatorCold)
+            .unwrap()
+            .message;
+        assert!(m.contains("the room's valve open 86 % of the time"), "{m}");
+        // Open only the last 2 days: the radiator was meant to be cold.
+        let shut = s(
+            3,
+            Source::Loxone,
+            Quantity::ValvePosition,
+            "Stellantrieb",
+            "Bad",
+            "%",
+            &[(NOW - 8 * D, 0.0), (NOW - 2 * D, 80.0)],
+        );
+        assert!(radiator_cold(&evaluate(&[hot, cold, shut], &up, NOW, &cfg)).is_empty());
+    }
+
     // rivet: verifies REQ-WARN-005
     #[test]
     fn a_valve_open_without_warming_is_an_anomaly() {
@@ -1088,7 +1315,12 @@ mod tests {
         assert!(window_ms(&c, &meta(Source::Loriot, Quantity::Temperature)) >= 4 * H);
         assert!(window_ms(&c, &meta(Source::Loriot, Quantity::Temperature)) < 24 * H);
         assert!(window_ms(&c, &meta(Source::Loxone, Quantity::Humidity)) >= 72 * H);
-        assert!(window_ms(&c, &meta(Source::Loxone, Quantity::ValvePosition)) < 24 * H);
+        // Valves and allocator radiators: the cold-radiator week.
+        assert!(window_ms(&c, &meta(Source::Loxone, Quantity::ValvePosition)) >= 7 * 24 * H);
+        let mut rad = meta(Source::Wmbus, Quantity::Temperature);
+        rad.key.field = "temp_radiator_c".into();
+        assert!(window_ms(&c, &rad) >= 7 * 24 * H);
+        assert!(window_ms(&c, &meta(Source::Wmbus, Quantity::Temperature)) < 24 * H);
     }
 
     // rivet: verifies REQ-WARN-006

@@ -475,6 +475,33 @@ artifacts:
       - type: constraint-satisfies
         target: SC-007
 
+  - id: REQ-WARN-008
+    type: requirement
+    title: Radiator cold all week while the heating runs
+    status: implemented
+    release: v0.7.0
+    description: >
+      A heat cost allocator whose radiator temperature never reached the
+      threshold (default 25 °C) for the whole window (default 7 days), while
+      another radiator of the house reached the hot threshold (default
+      35 °C) in the same window, gets a warning: the heating delivered hot
+      water but this radiator stayed cold (stuck valve pin, closed
+      lockshield, air). Where the room has a valve series, the valve must
+      also have been open at or above the valve threshold for at least the
+      share (default 50 %) of the window, so a radiator meant to be off is
+      not warned. A room marked unheated, or frost-only, gets no such
+      warning; a radiator without readings for the whole window is not
+      judged yet. Like every warning kind it is pushed by alerting
+      consumers (owner, 2026-11-25) and keeps one id while it holds.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-WARN-001
+      - type: traces-to
+        target: REQ-HEAT-001
+
   - id: REQ-TECHEM-002
     type: requirement
     title: Techem monthly reports uploaded and explained
