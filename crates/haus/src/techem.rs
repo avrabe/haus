@@ -16,8 +16,20 @@ use std::time::Duration;
 
 /// A Verbrauchsinfo is about 25 KB; anything far larger is not one.
 pub const MAX_FILE: usize = 2 * 1024 * 1024;
-/// The upload's whole body: a few years of monthly reports at once.
+/// At most this many files are read per upload: 5 years of monthly reports.
+pub const MAX_FILES: usize = 60;
+/// The upload's whole body.
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
+
+/// The hidden subcommand that reads one PDF from stdin.
+pub const READ_CMD: &str = "techem-read";
+/// Limits of the reading process: a small PDF can inflate to gigabytes
+/// (a "zip bomb"), and the reader is a large parser of untrusted input.
+const READ_MEMORY_KIB: u64 = 768 * 1024;
+const READ_CPU_S: u64 = 20;
+const READ_WALL: Duration = Duration::from_secs(30);
+/// One reading process at a time, however many uploads come in.
+static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 const TECHEM: &str = "techem/";
 const CLIMATE: &str = "climate/";
@@ -78,6 +90,87 @@ pub fn read_pdf(bytes: &[u8]) -> Result<Report, String> {
     techem::parse(&page).map_err(|e| e.to_string())
 }
 
+/// `haus techem-read`: one PDF on stdin, the report as JSON on the last
+/// line of stdout. Exit 1 if it is not a Verbrauchsinfo.
+pub fn read_stdin() -> i32 {
+    use std::io::Read;
+    let mut b = Vec::new();
+    if std::io::stdin()
+        .take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut b)
+        .is_err()
+        || b.len() > MAX_FILE
+    {
+        eprintln!("too large");
+        return 1;
+    }
+    match read_pdf(&b).and_then(|r| serde_json::to_string(&r).map_err(|e| e.to_string())) {
+        Ok(json) => {
+            println!("\n{json}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Read a PDF in a separate haus process limited in memory, CPU time and
+/// wall time, so a hostile PDF can kill only that process.
+#[cfg_attr(test, allow(dead_code))]
+pub async fn read_isolated(bytes: Vec<u8>) -> Result<Report, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    read_with(&exe, bytes).await
+}
+
+async fn read_with(exe: &std::path::Path, bytes: Vec<u8>) -> Result<Report, String> {
+    use tokio::io::AsyncWriteExt;
+    let _one = READING.acquire().await.map_err(|e| e.to_string())?;
+    // `ulimit -v` is enforced on Linux, where haus runs; elsewhere it may be
+    // refused, and the CPU and wall limits still hold.
+    let script = format!(
+        "ulimit -v {READ_MEMORY_KIB} 2>/dev/null; ulimit -t {READ_CPU_S} 2>/dev/null; exec \"$0\" {READ_CMD}"
+    );
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg(exe)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let run = async move {
+        // A child that dies early closes the pipe; its exit status tells why.
+        let _ = stdin.write_all(&bytes).await;
+        drop(stdin);
+        child.wait_with_output().await.map_err(|e| e.to_string())
+    };
+    let out = tokio::time::timeout(READ_WALL, run)
+        .await
+        .map_err(|_| "reading took too long".to_string())??;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.lines().next().unwrap_or("").trim();
+        return Err(if why.is_empty() {
+            format!("the reader stopped ({})", out.status)
+        } else {
+            why.chars().take(200).collect()
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    serde_json::from_str(last).map_err(|e| e.to_string())
+}
+
 /// What haus knows of each month from the reports.
 pub fn known(store: &Store) -> Result<BTreeMap<Month, Record>, String> {
     notes(store, TECHEM)
@@ -124,13 +217,18 @@ pub fn save(store: &Store, reports: &[Report]) -> Result<usize, String> {
     Ok(touched.len())
 }
 
-/// A form post from another site is refused: the page has no login, so a
+/// Only a post from haus's own page is taken: the page has no login, so a
 /// foreign page could otherwise post numbers into it. Browsers say where a
-/// request comes from in Sec-Fetch-Site; proxies leave it alone.
-pub fn cross_site(h: &HeaderMap) -> bool {
-    h.get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+/// request comes from in Sec-Fetch-Site, and proxies leave it alone; only
+/// "same-origin" (and "none", typed by the user) pass. Without that header
+/// only a client that sends no Origin either, a tool such as curl and not a
+/// browser, passes.
+pub fn allowed_origin(h: &HeaderMap) -> bool {
+    match h.get("sec-fetch-site").map(|v| v.to_str()) {
+        Some(Ok(v)) => v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none"),
+        Some(Err(_)) => false,
+        None => h.get(header::ORIGIN).is_none(),
+    }
 }
 
 /// POST /heizung: one or more Verbrauchsinfo PDFs. Answers with a redirect
@@ -140,8 +238,8 @@ pub async fn upload(
     headers: HeaderMap,
     mut form: Multipart,
 ) -> Response {
-    if cross_site(&headers) {
-        return (StatusCode::FORBIDDEN, "cross-site upload refused").into_response();
+    if !allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "upload from another site refused").into_response();
     }
     let mut files: Vec<Vec<u8>> = Vec::new();
     let mut failed = 0usize;
@@ -149,7 +247,7 @@ pub async fn upload(
         match form.next_field().await {
             Ok(Some(f)) => match f.bytes().await {
                 Ok(b) if b.is_empty() => {}
-                Ok(b) if b.len() > MAX_FILE => failed += 1,
+                Ok(b) if b.len() > MAX_FILE || files.len() >= MAX_FILES => failed += 1,
                 Ok(b) => files.push(b.to_vec()),
                 Err(_) => failed += 1,
             },
@@ -159,23 +257,22 @@ pub async fn upload(
             }
         }
     }
-    let s = state.clone();
-    let result = run_blocking(move || {
-        let mut reports = Vec::new();
-        let mut bad = 0usize;
-        for b in &files {
-            match read_pdf(b) {
-                Ok(r) => reports.push(r),
-                Err(e) => {
-                    // The file name is not logged: it carries the address.
-                    tracing::warn!("techem: a file was not read: {e}");
-                    bad += 1;
-                }
+    let mut reports = Vec::new();
+    let mut bad = 0usize;
+    for b in files {
+        match read(b).await {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                // The file name is not logged: it carries the address.
+                tracing::warn!("techem: a file was not read: {e}");
+                bad += 1;
             }
         }
-        save(s.ingest.store(), &reports).map(|_| (reports.len(), bad))
-    })
-    .await;
+    }
+    let s = state.clone();
+    let result = run_blocking(move || save(s.ingest.store(), &reports).map(|n| (n, reports.len())))
+        .await
+        .map(|(_, ok)| (ok, bad));
     match result {
         Ok((ok, bad)) => {
             tracing::info!("techem: {ok} report(s) read, {} refused", bad + failed);
@@ -198,6 +295,15 @@ pub async fn upload(
             (StatusCode::INTERNAL_SERVER_ERROR, "store unwritable").into_response()
         }
     }
+}
+
+/// The reader: a process of its own; in unit tests, where the test binary
+/// has no `techem-read`, in place (`read_with` is tested on the binary).
+async fn read(b: Vec<u8>) -> Result<Report, String> {
+    #[cfg(not(test))]
+    return read_isolated(b).await;
+    #[cfg(test)]
+    return run_blocking(move || read_pdf(&b)).await;
 }
 
 /// The page's notice for `?techem=<read>-<refused>`.
@@ -336,13 +442,22 @@ mod tests {
 
     // rivet: verifies REQ-TECHEM-002
     #[test]
-    fn cross_site_posts_are_refused() {
-        let mut h = HeaderMap::new();
-        assert!(!cross_site(&h));
-        h.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(!cross_site(&h));
-        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert!(cross_site(&h));
+    fn only_posts_from_the_page_itself_pass() {
+        let with = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            allowed_origin(&h)
+        };
+        assert!(with(&[("sec-fetch-site", "same-origin")]));
+        assert!(with(&[("sec-fetch-site", "none")]));
+        assert!(!with(&[("sec-fetch-site", "cross-site")]));
+        assert!(!with(&[("sec-fetch-site", "same-site")]));
+        // A browser without Sec-Fetch-Site still sends Origin: refused.
+        assert!(!with(&[("origin", "https://elsewhere.example")]));
+        // Neither header: not a browser, so no forged form.
+        assert!(with(&[]));
     }
 
     #[test]
@@ -645,5 +760,70 @@ mod tests {
             h.contains("<td>2030-02</td><td class=\"num\">2222</td>"),
             "{h}"
         );
+    }
+
+    /// The haus binary cargo builds next to this test binary (for the
+    /// integration tests in tests/).
+    fn haus_exe() -> std::path::PathBuf {
+        let me = std::env::current_exe().unwrap();
+        let exe = me.parent().unwrap().parent().unwrap().join("haus");
+        assert!(exe.exists(), "{} not built", exe.display());
+        exe
+    }
+
+    // rivet: verifies REQ-TECHEM-002
+    // rivet: verifies DD-029
+    #[tokio::test]
+    async fn the_reader_runs_as_its_own_process() {
+        let r = read_with(&haus_exe(), report_pdf()).await.unwrap();
+        assert_eq!(r, read_pdf(&report_pdf()).unwrap());
+        let e = read_with(&haus_exe(), b"%PDF-1.4 nothing".to_vec())
+            .await
+            .unwrap_err();
+        assert!(!e.is_empty());
+    }
+
+    /// A 1 MiB PDF whose page inflates to 1 GiB: the reading process hits
+    /// its memory limit and dies; haus answers with an error. Linux only,
+    /// where `ulimit -v` is enforced.
+    // rivet: verifies REQ-TECHEM-002
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pdf_bomb_kills_only_the_reader() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use pdf_extract::{dictionary, Document, Object, Stream};
+        use std::io::Write;
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
+        let block = vec![b' '; 1 << 20];
+        for _ in 0..1024 {
+            z.write_all(&block).unwrap();
+        }
+        let packed = z.finish().unwrap();
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content = doc.add_object(Stream::new(
+            dictionary! { "Filter" => "FlateDecode" },
+            packed,
+        ));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bomb = Vec::new();
+        doc.save_to(&mut bomb).unwrap();
+        assert!(bomb.len() < MAX_FILE, "{}", bomb.len());
+        let t = std::time::Instant::now();
+        let e = read_with(&haus_exe(), bomb).await.unwrap_err();
+        // The limit stopped it, not a parse error after inflating 1 GiB.
+        assert!(e.contains("memory allocation"), "{e}");
+        assert!(t.elapsed() < READ_WALL + Duration::from_secs(5));
     }
 }

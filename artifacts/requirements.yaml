@@ -490,7 +490,9 @@ artifacts:
       explains it: the outside temperature and heating degree days (G20/15)
       from Open-Meteo's archive at the rounded weather place, kWh per degree
       day, the units haus read from the allocators itself, and Techem's
-      hot-water factor (kWh per m3). A post from another site is refused.
+      hot-water factor (kWh per m3). A post from another site is refused,
+      and a hostile PDF (one that inflates to gigabytes) costs at most a
+      bounded reading process, never haus itself.
     fields:
       priority: should
       category: functional

@@ -899,8 +899,13 @@ artifacts:
         from the newest report wins; "–*" is no value. The numbers go to a
         "notes" table (key techem/YYYY-MM, JSON), and the monthly climate to
         climate/YYYY-MM, fetched once per finished month from Open-Meteo's
-        archive. A panic in the PDF reader is caught and the file refused.
-        A form post whose Sec-Fetch-Site is cross-site is refused.
+        archive. Each PDF is read in a separate haus process
+        (`haus techem-read`, one at a time) limited to 768 MiB of memory,
+        20 s of CPU and 30 s of wall time, so a PDF that inflates to
+        gigabytes kills only that process; at most 60 files per upload. A
+        post passes only with Sec-Fetch-Site same-origin or none, or, when a
+        client sends no Sec-Fetch-Site, with no Origin either (not a
+        browser).
       rationale: >
         Plain text extraction loses the columns: a report that shows units
         only for the year before would otherwise put them in the report's

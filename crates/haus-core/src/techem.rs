@@ -191,7 +191,7 @@ pub struct Values {
 }
 
 /// What one report says.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     /// The month the report is for.
     pub month: Month,
