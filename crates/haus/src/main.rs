@@ -12,6 +12,7 @@ mod import_cmd;
 mod loxone;
 mod sse;
 mod state;
+mod techem;
 mod weather;
 mod websocket;
 mod wmbus;
@@ -75,7 +76,13 @@ enum Cli {
     Run,
     Import(import_cmd::ImportArgs),
     Compare(compare_cmd::CompareArgs),
-    Exit { code: i32, stdout: String },
+    /// Internal: read one Techem PDF from stdin, in a process of its own
+    /// with resource limits (see `techem::read_isolated`).
+    TechemRead,
+    Exit {
+        code: i32,
+        stdout: String,
+    },
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
@@ -109,6 +116,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
                 stdout: format!("haus compare: {e}\n\n{}", compare_cmd::USAGE),
             },
         },
+        Some(techem::READ_CMD) if args.len() == 1 => Cli::TechemRead,
         Some("import") => match import_cmd::parse(&args[1..], std::env::var("HAUS_STORE").ok()) {
             Ok(a) => Cli::Import(a),
             Err(e) => Cli::Exit {
@@ -217,6 +225,7 @@ fn main() -> anyhow::Result<()> {
         Cli::Run => {}
         Cli::Import(a) => std::process::exit(import_cmd::run(&a)),
         Cli::Compare(a) => std::process::exit(compare_cmd::run(&a)),
+        Cli::TechemRead => std::process::exit(techem::read_stdin()),
         Cli::Exit { code, stdout } => {
             if code == 0 {
                 println!("{stdout}");
@@ -361,7 +370,12 @@ async fn run() -> anyhow::Result<()> {
         .route("/status", get(dashboard::status_page))
         .route("/api/warnings", get(dashboard::warnings_api))
         .route("/house", get(house_view::house_page))
-        .route("/heizung", get(heating_page::heizung_page))
+        .route(
+            "/heizung",
+            get(heating_page::heizung_page)
+                .post(techem::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(techem::MAX_BODY)),
+        )
         .route("/api/house", get(house_view::house_api))
         .route("/api/weather", get(weather::weather_api))
         .route("/static/{name}", get(dashboard::static_file))
@@ -399,6 +413,7 @@ async fn run() -> anyhow::Result<()> {
             p.lon
         );
         tokio::spawn(weather::run(p));
+        tokio::spawn(techem::run_climate(state.clone(), p));
     }
 
     if let Some(cfg) = loxone {

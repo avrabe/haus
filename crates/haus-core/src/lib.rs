@@ -34,6 +34,7 @@ pub mod nav;
 pub mod sensors;
 pub mod storage;
 pub mod store;
+pub mod techem;
 pub mod thermal;
 pub mod warn;
 pub mod weather;

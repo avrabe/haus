@@ -877,3 +877,47 @@ artifacts:
     links:
       - type: satisfies
         target: REQ-WARN-007
+
+  - id: DD-029
+    type: design-decision
+    title: Techem reports read by text position, numbers kept as notes
+    status: implemented
+    release: v0.6.0
+    description: >
+      The Verbrauchsinfo PDF is read in memory with pdf-extract, which gives
+      every character with its position on the page; the table's columns are
+      told apart by position. Only the month's numbers are stored, in a
+      separate key-value table of the store.
+    fields:
+      decision: >
+        Characters are grouped into lines (baselines within 2 pt) and tokens
+        (gaps over 7 pt). The column heads ("Verbrauch im", three times)
+        give the column starts, also when the PDF merges two heads into one
+        token; a value belongs to the column it starts in. The columns are
+        the report month, the month before and the year before, checked
+        against the month names where they can be read. Per field the value
+        from the newest report wins; "–*" is no value. The numbers go to a
+        "notes" table (key techem/YYYY-MM, JSON), and the monthly climate to
+        climate/YYYY-MM, fetched once per finished month from Open-Meteo's
+        archive. Each PDF is read in a separate haus process
+        (`haus techem-read`, one at a time) limited to 768 MiB of memory,
+        20 s of CPU and 30 s of wall time, so a PDF that inflates to
+        gigabytes kills only that process; at most 60 files per upload. A
+        post passes only with Sec-Fetch-Site same-origin or none, or, when a
+        client sends no Sec-Fetch-Site, with no Origin either (not a
+        browser).
+      rationale: >
+        Plain text extraction loses the columns: a report that shows units
+        only for the year before would otherwise put them in the report's
+        own month. All 27 reports from 2024-09 to 2026-11 were read and
+        checked against pdftotext. A new table keeps a rollback safe, as an
+        older haus ignores it; a new series source would not be. Techem's
+        reports correct earlier months (a month first shown at about half
+        its later value), so the newest report decides.
+      alternatives: >
+        Keeping the PDF for download (names and address on the host's
+        disk; declined by the owner); the Techem tenant portal
+        (no public API); typing the numbers in by hand.
+    links:
+      - type: satisfies
+        target: REQ-TECHEM-002

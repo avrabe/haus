@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use haus_core::heating::{daily_means, daily_units, fit, pair, sum_days, Fit, MIN_DAYS};
 use haus_core::store::{Quantity, Source};
+use haus_core::techem::{Climate, Known, Month, Record};
 use haus_core::warn;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -47,6 +48,15 @@ pub struct Input {
     pub room_c: BTreeMap<String, BTreeMap<NaiveDate, f64>>,
     /// The room temperature by haus's own air sensors now.
     pub room_now: BTreeMap<String, f64>,
+    /// What the uploaded Techem reports say, per month.
+    pub techem: BTreeMap<Month, Record>,
+    /// Each report month's outside temperature.
+    pub climate: BTreeMap<Month, Climate>,
+    /// The units haus's own readings counted per month, and the first day
+    /// haus had readings in that month.
+    pub own_units: BTreeMap<Month, (f64, NaiveDate)>,
+    /// Said after an upload.
+    pub notice: Option<String>,
 }
 
 fn local_day(t: i64) -> NaiveDate {
@@ -83,6 +93,7 @@ fn load(s: &AppState, now: i64) -> Result<Input, String> {
         Ok(p)
     };
     let mut meters: BTreeMap<String, Meter> = BTreeMap::new();
+    let mut own_units: BTreeMap<Month, (f64, NaiveDate)> = BTreeMap::new();
     let latest = |id| store.latest(id).ok().flatten().map(|(_, v)| v);
     for (id, m) in all.iter().filter(|(_, m)| m.key.source == Source::Wmbus) {
         let e = meters.entry(m.key.source_id.clone()).or_default();
@@ -95,6 +106,18 @@ fn load(s: &AppState, now: i64) -> Result<Input, String> {
                     .to_string();
                 e.units = daily_units(&points(*id)?, local_day);
                 e.period = latest(*id);
+                // The whole history, for the months next to Techem's.
+                let all_points = store.range(*id, 0, now).map_err(|e| e.to_string())?;
+                for (d, u) in daily_units(&all_points, local_day) {
+                    let m = own_units.entry(Month::of(d)).or_insert((0.0, d));
+                    m.0 += u;
+                    m.1 = m.1.min(d);
+                }
+                if let Some((t, _)) = all_points.first() {
+                    let d = local_day(*t);
+                    let m = own_units.entry(Month::of(d)).or_insert((0.0, d));
+                    m.1 = m.1.min(d);
+                }
             }
             "temp_room_c" => e.est_c = latest(*id),
             "temp_radiator_c" => e.radiator_c = latest(*id),
@@ -164,7 +187,12 @@ fn load(s: &AppState, now: i64) -> Result<Input, String> {
             outside_days = vec![daily_means(&points(*id)?, from, now, HOLD, local_day)];
         }
     }
+    let store = s.ingest.store();
     Ok(Input {
+        techem: crate::techem::known(store)?,
+        climate: crate::techem::climate(store)?,
+        own_units,
+        notice: None,
         today: local_day(now),
         meters,
         outside: median_days(&outside_days),
@@ -193,15 +221,21 @@ pub fn enabled() -> bool {
 }
 
 /// GET /heizung
-pub async fn heizung_page(State(state): State<AppState>) -> Response {
+pub async fn heizung_page(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>,
+) -> Response {
     let s = state.clone();
     let now = now_ms();
     match run_blocking(move || load(&s, now)).await {
-        Ok(input) => page(
-            "Heizung",
-            &format!(r#"<div class="heizung">{}</div>"#, render(&input)),
-        )
-        .into_response(),
+        Ok(mut input) => {
+            input.notice = crate::techem::notice(q.get("techem").map(String::as_str));
+            page(
+                "Heizung",
+                &format!(r#"<div class="heizung">{}</div>"#, render(&input)),
+            )
+            .into_response()
+        }
         Err(e) => {
             tracing::error!("heizung: {e}");
             (
@@ -238,6 +272,7 @@ pub fn render(i: &Input) -> String {
     let mut h = String::from("<h1>Heizung</h1>");
     if i.meters.is_empty() {
         h.push_str(r#"<p class="empty">No heating cost allocator has sent anything yet.</p>"#);
+        h.push_str(&render_techem(i));
         return h;
     }
     let total = sum_days(i.meters.iter().map(|m| &m.units));
@@ -368,6 +403,74 @@ pub fn render(i: &Input) -> String {
     }
     h.push_str("</tbody></table>");
     h.push_str(r#"<p class="note">Units are the allocators' own counts (Techem). A day's units count on the day the reading arrived; today is still counting and is left out of the relations.</p>"#);
+    h.push_str(&render_techem(i));
+    h
+}
+
+/// Below this many degree days a month's heating is too small to compare.
+const MIN_DEGREE_DAYS: f64 = 50.0;
+
+/// The Techem reports month by month, with what explains them: the
+/// weather (degree days), haus's own allocator count and Techem's factor
+/// for hot water (REQ-TECHEM-002).
+fn render_techem(i: &Input) -> String {
+    let mut h = String::from(r#"<h2 id="techem">Techem month by month</h2>"#);
+    if let Some(n) = &i.notice {
+        let _ = write!(h, r#"<p class="notice">{}</p>"#, esc(n));
+    }
+    h.push_str(r#"<form class="upload" method="post" enctype="multipart/form-data"><label>Drop Techem Verbrauchsinfo PDFs here, or choose them <input type="file" name="report" accept="application/pdf,.pdf" multiple></label> <button type="submit">Read</button></form>"#);
+    h.push_str(r#"<p class="note">haus keeps only the numbers of the table; the PDF, with the names and the address on it, is not stored.</p>"#);
+    if i.techem.is_empty() {
+        h.push_str(r#"<p class="empty">No report read yet.</p>"#);
+        return h;
+    }
+    let num = |k: Option<Known>, digits: usize| -> String {
+        match k {
+            Some(k) => {
+                let star = if k.value.provisional {
+                    r#"<abbr title="Techem: not all readings were in when the report was made">*</abbr>"#
+                } else {
+                    ""
+                };
+                format!("{:.*}{star}", digits, k.value.v)
+            }
+            None => "–".to_string(),
+        }
+    };
+    h.push_str(r#"<table class="techem"><thead><tr><th>Month</th><th class="num">Heating kWh</th><th class="num">Outside °C</th><th class="num">Degree days</th><th class="num">kWh per degree day</th><th class="num">Units Techem</th><th class="num">Units haus</th><th class="num">Hot water m³</th><th class="num">Hot water kWh</th><th class="num">kWh per m³</th></tr></thead><tbody>"#);
+    for (m, r) in i.techem.iter().rev() {
+        let c = i.climate.get(m);
+        let per_dd = match (r.heat_kwh, c) {
+            (Some(k), Some(c)) if c.degree_days >= MIN_DEGREE_DAYS => {
+                format!("{:.2}", k.value.v / c.degree_days)
+            }
+            _ => "–".to_string(),
+        };
+        let own = match i.own_units.get(m) {
+            Some((u, first)) if *first > m.first_day() => {
+                format!(r#"{u:.0}<abbr title="haus has readings from {first} on">+</abbr>"#)
+            }
+            Some((u, _)) => format!("{u:.0}"),
+            None => "–".to_string(),
+        };
+        let factor = match (r.water_kwh, r.water_m3) {
+            (Some(k), Some(v)) if v.value.v > 0.0 => format!("{:.0}", k.value.v / v.value.v),
+            _ => "–".to_string(),
+        };
+        let _ = write!(
+            h,
+            r#"<tr><td>{m}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{per_dd}</td><td class="num">{}</td><td class="num">{own}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{factor}</td></tr>"#,
+            num(r.heat_kwh, 0),
+            c.map(|c| format!("{:.1}", c.mean_c)).unwrap_or("–".into()),
+            c.map(|c| format!("{:.0}", c.degree_days))
+                .unwrap_or("–".into()),
+            num(r.heat_units, 0),
+            num(r.water_m3, 1),
+            num(r.water_kwh, 0),
+        );
+    }
+    h.push_str("</tbody></table>");
+    h.push_str(r#"<p class="note"><b>kWh per degree day</b> takes the weather out of the heating: degree days (G20/15) add up how far each day below 15 °C stayed under 20 °C. When kWh per degree day stays about the same, more kWh came from a colder month; when it rises, the flat used more heat for the same weather. Months under 50 degree days are left out. The outside temperature is Open-Meteo's archive at the rounded place of the weather setting. <b>Units haus</b> are what haus read from the allocators itself (+: haus started reading during that month). Techem's <b>hot water kWh</b> is not measured: it is the volume times a factor Techem sets, shown as <b>kWh per m³</b>; when the factor changes, the kWh change with the same water.</p>"#);
     h
 }
 
@@ -572,7 +675,72 @@ mod tests {
             has_outside: true,
             room_c: [("Diele".to_string(), BTreeMap::new())].into(),
             room_now: [("Diele".to_string(), 20.0)].into(),
+            ..Input::default()
         }
+    }
+
+    // rivet: verifies REQ-TECHEM-002
+    // rivet: verifies DD-029
+    #[test]
+    fn the_techem_months_come_with_what_explains_them() {
+        use haus_core::techem::Value;
+        let m = |y, mo| Month::new(y, mo).unwrap();
+        let k = |v: f64, provisional: bool| {
+            Some(Known {
+                value: Value { v, provisional },
+                issued: d(1),
+            })
+        };
+        let mut i = input();
+        i.notice = Some("2 report(s) read.".into());
+        i.techem.insert(
+            m(2030, 11),
+            Record {
+                heat_kwh: k(2345.0, false),
+                heat_units: None,
+                water_kwh: k(205.0, false),
+                water_m3: k(1.3, false),
+            },
+        );
+        i.techem.insert(
+            m(2030, 7),
+            Record {
+                heat_kwh: k(0.0, false),
+                heat_units: k(0.0, false),
+                water_kwh: k(155.0, true),
+                water_m3: k(0.9, false),
+            },
+        );
+        i.climate.insert(
+            m(2030, 11),
+            Climate {
+                mean_c: 4.2,
+                degree_days: 469.0,
+                days: 30,
+            },
+        );
+        i.climate.insert(
+            m(2030, 7),
+            Climate {
+                mean_c: 20.0,
+                degree_days: 0.0,
+                days: 31,
+            },
+        );
+        i.own_units.insert(
+            m(2030, 11),
+            (42.0, NaiveDate::from_ymd_opt(2030, 11, 18).unwrap()),
+        );
+        let h = render(&i);
+        assert!(h.contains(r#"<p class="notice">2 report(s) read.</p>"#));
+        assert!(h.contains(r#"enctype="multipart/form-data""#) && h.contains("multiple"));
+        // November: 2345 / 469 = 5.00 kWh per degree day; 205 / 1.3 = 158.
+        assert!(h.contains(r#"<td>2030-11</td><td class="num">2345</td><td class="num">4.2</td><td class="num">469</td><td class="num">5.00</td><td class="num">–</td><td class="num">42<abbr title="haus has readings from 2030-11-18 on">+</abbr></td><td class="num">1.3</td><td class="num">205</td><td class="num">158</td>"#), "{h}");
+        // July: too warm to compare; provisional value marked.
+        assert!(h.contains(r#"<td>2030-07</td><td class="num">0</td><td class="num">20.0</td><td class="num">0</td><td class="num">–</td>"#), "{h}");
+        assert!(h.contains("155<abbr"));
+        // Newest month first.
+        assert!(h.find("2030-11").unwrap() < h.find("2030-07").unwrap());
     }
 
     // rivet: verifies DD-026

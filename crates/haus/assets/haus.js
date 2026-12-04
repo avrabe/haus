@@ -8,3 +8,7 @@
     if (e.key === "Escape") open().forEach(function (d) { d.open = false; });
   });
 })();
+// The Techem upload: PDFs dropped or chosen are sent at once.
+document.querySelectorAll("form.upload input[type=file]").forEach(function (i) {
+  i.addEventListener("change", function () { if (i.files.length) i.form.submit(); });
+});
