@@ -881,7 +881,7 @@ artifacts:
   - id: DD-029
     type: design-decision
     title: Techem reports read by text position, numbers kept as notes
-    status: implemented
+    status: verified
     release: v0.6.0
     description: >
       The Verbrauchsinfo PDF is read in memory with pdf-extract, which gives
