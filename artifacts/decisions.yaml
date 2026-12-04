@@ -384,6 +384,8 @@ artifacts:
         target: REQ-WARN-005
       - type: satisfies
         target: REQ-WARN-006
+      - type: satisfies
+        target: REQ-WARN-008
       - type: traces-to
         target: REQ-WOHL-001
 
