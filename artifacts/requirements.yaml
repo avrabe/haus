@@ -478,7 +478,7 @@ artifacts:
   - id: REQ-WARN-008
     type: requirement
     title: Radiator cold all week while the heating runs
-    status: implemented
+    status: verified
     release: v0.7.0
     description: >
       A heat cost allocator whose radiator temperature never reached the
