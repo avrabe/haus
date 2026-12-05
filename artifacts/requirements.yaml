@@ -505,7 +505,7 @@ artifacts:
   - id: REQ-WARN-009
     type: requirement
     title: A cold radiator is judged only with an open valve
-    status: implemented
+    status: verified
     release: v0.7.1
     description: >
       Narrows REQ-WARN-008: the radiator-cold warning needs a valve series of
