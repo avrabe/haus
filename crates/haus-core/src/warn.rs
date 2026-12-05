@@ -660,7 +660,9 @@ pub fn evaluate(
             }
         }
         // Cold radiator: never warm all window while the heating delivered
-        // hot water elsewhere, and the room's valve (if it has one) open.
+        // hot water elsewhere and the room's valve was open. Without a
+        // followed valve nothing tells a stuck radiator from one turned off
+        // at its head on purpose, so such rooms are not judged.
         let Some((hot, hot_s)) = hottest.filter(|(v, _)| *v >= d.radiator_warm_c) else {
             continue;
         };
@@ -677,11 +679,9 @@ pub fn evaluate(
                 share_since(&v.recent, radiator_from, now_ms, |x| x >= d.valve_open_pct)
             })
             .fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
-        if !room_valves.is_empty()
-            && valve_share.is_none_or(|x| x * 100.0 < d.radiator_valve_share_pct)
-        {
+        let Some(share) = valve_share.filter(|x| x * 100.0 >= d.radiator_valve_share_pct) else {
             continue;
-        }
+        };
         for r in ss.iter().filter(|s| is_radiator(&s.meta)) {
             if std::ptr::eq(*r, hot_s) {
                 continue;
@@ -692,10 +692,6 @@ pub fn evaluate(
             if max >= d.radiator_cold_c {
                 continue;
             }
-            let valve = match valve_share {
-                Some(x) => format!(", the room's valve open {:.0} % of the time", x * 100.0),
-                None => String::new(),
-            };
             let mut ids = vec![r.id];
             ids.extend(room_valves.iter().map(|v| v.id));
             out.push(Warning {
@@ -703,8 +699,11 @@ pub fn evaluate(
                 room: room.to_string(),
                 series: ids,
                 message: format!(
-                    "{} never above {max:.1} °C in {} days while {} reached {hot:.1} °C{valve}: check its valve (stuck pin), the lockshield or air",
-                    r.meta.name, d.radiator_days, hot_s.meta.name
+                    "{} never above {max:.1} °C in {} days while {} reached {hot:.1} °C, the room's valve open {:.0} % of the time: check its valve (stuck pin), the lockshield or air",
+                    r.meta.name,
+                    d.radiator_days,
+                    hot_s.meta.name,
+                    share * 100.0
                 ),
                 since_ms: Some(radiator_from),
             });
@@ -1159,15 +1158,34 @@ mod tests {
             .collect()
     }
 
+    fn valve(id: u32, room: &str, pts: &[(i64, f64)]) -> SeriesData {
+        s(
+            id,
+            Source::Loxone,
+            Quantity::ValvePosition,
+            "Stellantrieb",
+            room,
+            "%",
+            pts,
+        )
+    }
+
     // rivet: verifies REQ-WARN-008
+    // rivet: verifies REQ-WARN-009
     #[test]
     fn a_radiator_cold_all_week_while_others_heat_is_warned() {
         let cfg = WarnConfig::default();
-        let up = [(Source::Wmbus, true)];
+        let up = [(Source::Wmbus, true), (Source::Loxone, true)];
         let hot = radiator(1, "Zimmer", 59.0);
         let cold = radiator(2, "Bad", 19.5);
-        let w = evaluate(&[hot.clone(), cold.clone()], &up, NOW, &cfg);
-        assert_eq!(radiator_cold(&w), vec![("Bad".to_string(), vec![2])]);
+        let open = valve(3, "Bad", &[(NOW - 8 * D, 80.0)]);
+        let ev = |ss: &[SeriesData], c: &WarnConfig| {
+            let mut all = ss.to_vec();
+            all.push(open.clone());
+            evaluate(&all, &up, NOW, c)
+        };
+        let w = ev(&[hot.clone(), cold.clone()], &cfg);
+        assert_eq!(radiator_cold(&w), vec![("Bad".to_string(), vec![2, 3])]);
         let m = &w
             .iter()
             .find(|w| w.kind == Kind::RadiatorCold)
@@ -1180,14 +1198,27 @@ mod tests {
         // One warm hour in the week: not cold.
         let mut warmed = cold.clone();
         warmed.recent[100].1 = 30.0;
-        assert!(radiator_cold(&evaluate(&[hot.clone(), warmed], &up, NOW, &cfg)).is_empty());
+        assert!(radiator_cold(&ev(&[hot.clone(), warmed], &cfg)).is_empty());
         // Summer: no radiator got hot, so nothing to compare.
         let mild = radiator(1, "Zimmer", 30.0);
-        assert!(radiator_cold(&evaluate(&[mild, cold.clone()], &up, NOW, &cfg)).is_empty());
+        assert!(radiator_cold(&ev(&[mild, cold.clone()], &cfg)).is_empty());
         // Readings for less than the whole week: not judged yet.
         let mut short = cold.clone();
         short.recent.retain(|(t, _)| *t > NOW - 5 * D);
-        assert!(radiator_cold(&evaluate(&[hot.clone(), short], &up, NOW, &cfg)).is_empty());
+        assert!(radiator_cold(&ev(&[hot.clone(), short], &cfg)).is_empty());
+        // No valve in the room: a radiator turned off at its head looks the
+        // same as a stuck one, so it is not judged.
+        assert!(radiator_cold(&evaluate(&[hot.clone(), cold.clone()], &up, NOW, &cfg)).is_empty());
+        // A valve haus does not follow live counts as none.
+        let mut unfollowed = open.clone();
+        unfollowed.followed = false;
+        assert!(radiator_cold(&evaluate(
+            &[hot.clone(), cold.clone(), unfollowed],
+            &up,
+            NOW,
+            &cfg
+        ))
+        .is_empty());
         // A room whose radiators are off on purpose.
         let mut off = cfg.clone();
         off.rooms.insert(
@@ -1197,7 +1228,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(radiator_cold(&evaluate(&[hot, cold], &up, NOW, &off)).is_empty());
+        assert!(radiator_cold(&ev(&[hot, cold], &off)).is_empty());
     }
 
     // rivet: verifies REQ-WARN-008

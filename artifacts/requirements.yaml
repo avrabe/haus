@@ -502,6 +502,27 @@ artifacts:
       - type: traces-to
         target: REQ-HEAT-001
 
+  - id: REQ-WARN-009
+    type: requirement
+    title: A cold radiator is judged only with an open valve
+    status: verified
+    release: v0.7.1
+    description: >
+      Narrows REQ-WARN-008: the radiator-cold warning needs a valve series of
+      the room that haus follows live and that was open at or above the valve
+      threshold for at least the share (default 50 %) of the window. A room
+      with no such valve is not judged, because a radiator turned off at its
+      thermostat head on purpose reads the same as a stuck one. A rehearsal of
+      v0.7.0 on a copy of the live store raised this warning for two rooms
+      kept unheated on purpose, one with no valve and one whose valve haus
+      does not follow; an alarm reaches the owner at any hour.
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-WARN-008
+
   - id: REQ-TECHEM-002
     type: requirement
     title: Techem monthly reports uploaded and explained
