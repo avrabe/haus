@@ -18,7 +18,7 @@ use haus_core::loxone::{
     public_key_sha256, resolve_states, weather_server, Cmd, HashAlg, Header, LoxUuid, MsgKind,
     Response, Secret, Session, LOXONE_EPOCH_UNIX_S,
 };
-use haus_core::store::{SeriesKey, SeriesMeta, Source};
+use haus_core::store::{Quantity, SeriesKey, SeriesMeta, Source};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,6 +49,8 @@ pub struct LoxoneConfig {
     pub overrides: HashMap<String, String>,
     /// Controls to follow live although no history was imported for them
     /// (LOXONE_TRACK): their series are created from the structure file.
+    /// `uuid` follows the control's value; `uuid/state` one named state of
+    /// it, for controls with many (a room controller's `operatingMode`).
     pub track: Vec<String>,
     /// SHA-256 (hex) of the Miniserver's public key. Without it the first
     /// key seen is trusted and remembered in the token file.
@@ -436,6 +438,25 @@ impl Conn<'_> {
 }
 
 /// The Loxone series the store knows: `(control uuid, field)` → metadata.
+/// The series for one named state of a tracked control (`uuid/state`).
+/// `tempActual` is the room's air temperature; every other state (targets,
+/// modes) is a heating state, so it never stands in for room air.
+fn state_meta(uuid: &str, field: &str, info: haus_core::loxone::ControlInfo) -> SeriesMeta {
+    let temp = field.starts_with("temp") || field.ends_with("Temperature");
+    let quantity = if field == "tempActual" {
+        Quantity::Temperature
+    } else {
+        Quantity::Heating
+    };
+    SeriesMeta {
+        key: SeriesKey::new(Source::Loxone, uuid.to_lowercase(), field),
+        quantity,
+        unit: if temp { "°C".into() } else { String::new() },
+        name: format!("{} {field}", info.name),
+        room: info.room,
+    }
+}
+
 fn wanted_series(state: &AppState) -> Result<HashMap<(String, String), SeriesMeta>, BoxError> {
     Ok(state
         .ingest
@@ -558,7 +579,17 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
         serde_json::from_str(&c.request_text(&Cmd::StructureFile, None).await?)?;
     // Tracked controls without imported history get their series now.
     let mut tracked = Vec::new();
-    for uuid in &cfg.track {
+    for entry in &cfg.track {
+        if let Some((uuid, field)) = entry.split_once('/') {
+            match describe_control(&structure, uuid) {
+                Some(info) => tracked.push(state_meta(uuid, field, info)),
+                None => {
+                    tracing::warn!("Loxone: tracked control {uuid} is not in the structure file")
+                }
+            }
+            continue;
+        }
+        let uuid = entry;
         match describe_control(&structure, uuid) {
             Some(info) if info.value_state.is_some() => {
                 let (quantity, unit) = loxone_quantity(&info.category, &info.name);
@@ -1483,6 +1514,7 @@ pub(crate) mod tests {
 
     // rivet: verifies REQ-LOX-005
     // rivet: verifies DD-013
+    // rivet: verifies REQ-LOX-006
     #[tokio::test(flavor = "current_thread")]
     async fn tracked_controls_get_series_and_retired_fields_get_nothing() {
         let _serial = crate::state::tests::serial().await;
@@ -1493,14 +1525,25 @@ pub(crate) mod tests {
         let token_file = tmp_file("track");
         let mut cfg = config(url, PASSWORD, token_file.clone());
         cfg.overrides = HashMap::from([(format!("{ROOM}/HCm"), "-".to_string())]);
-        cfg.track = vec![TRACKED.to_uppercase(), LUX.to_string()];
+        cfg.track = vec![
+            TRACKED.to_uppercase(),
+            LUX.to_string(),
+            // One named state of a control with many.
+            format!("{ROOM}/tempTarget"),
+        ];
         let task = tokio::spawn(run_loxone_connection(st.clone(), cfg));
-        wait_for("the tracked sensor's value", || {
-            st.ingest
-                .store()
-                .series_id(&SeriesKey::new(Source::Loxone, TRACKED, "Default"))
-                .unwrap()
-                .is_some_and(|_| points(&st, TRACKED, "Default") == vec![55.0])
+        wait_for("the tracked values", || {
+            let has = |id: &str, f: &str| {
+                st.ingest
+                    .store()
+                    .series_id(&SeriesKey::new(Source::Loxone, id, f))
+                    .unwrap()
+                    .is_some()
+            };
+            has(TRACKED, "Default")
+                && points(&st, TRACKED, "Default") == vec![55.0]
+                && has(ROOM, "tempTarget")
+                && points(&st, ROOM, "tempTarget") == vec![19.0]
         })
         .await;
         task.abort();
@@ -1519,12 +1562,21 @@ pub(crate) mod tests {
             (l.1.quantity, l.1.unit.as_str()),
             (haus_core::store::Quantity::Other, "lx")
         );
+        // The named state: a heating state in °C, never room air.
+        let r = metas
+            .iter()
+            .find(|(_, m)| m.key.source_id == ROOM && m.key.field == "tempTarget")
+            .unwrap();
+        assert_eq!(
+            (r.1.quantity, r.1.unit.as_str()),
+            (haus_core::store::Quantity::Heating, "°C")
+        );
         // The retired field got nothing, the plain one did.
         assert!(points(&st, ROOM, "HCm").is_empty());
         assert_eq!(points(&st, CTRL, "Default"), vec![21.5]);
         let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(
-            log.contains("3 of 4 series mapped to states, 1 retired"),
+            log.contains("4 of 5 series mapped to states, 1 retired"),
             "{log}"
         );
         // Warnings judge only what is followed live: the retired field is not.
@@ -1532,7 +1584,8 @@ pub(crate) mod tests {
         assert!(followed.contains(&(CTRL.to_string(), "Default".to_string())));
         assert!(followed.contains(&(TRACKED.to_string(), "Default".to_string())));
         assert!(!followed.contains(&(ROOM.to_string(), "HCm".to_string())));
-        assert_eq!(followed.len(), 3);
+        assert!(followed.contains(&(ROOM.to_string(), "tempTarget".to_string())));
+        assert_eq!(followed.len(), 4);
         let _ = std::fs::remove_file(&token_file);
     }
 
