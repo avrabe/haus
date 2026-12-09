@@ -14,9 +14,9 @@ use futures::{SinkExt, StreamExt};
 use haus_core::import::loxone_quantity;
 use haus_core::ingest::Item;
 use haus_core::loxone::{
-    describe_control, hmac_hex, parse_value_events, parse_weather_events, password_hash,
-    public_key_sha256, resolve_states, weather_server, Cmd, HashAlg, Header, LoxUuid, MsgKind,
-    Response, Secret, Session, LOXONE_EPOCH_UNIX_S,
+    describe_control, hmac_hex, parse_io_all, parse_value_events, parse_weather_events,
+    password_hash, public_key_sha256, resolve_states, weather_server, Cmd, HashAlg, Header,
+    LoxUuid, MsgKind, Response, Secret, Session, LOXONE_EPOCH_UNIX_S,
 };
 use haus_core::store::{Quantity, SeriesKey, SeriesMeta, Source};
 use std::collections::HashMap;
@@ -52,6 +52,11 @@ pub struct LoxoneConfig {
     /// `uuid` follows the control's value; `uuid/state` one named state of
     /// it, for controls with many (a room controller's `operatingMode`).
     pub track: Vec<String>,
+    /// Blocks whose outputs are read every `poll_interval` (LOXONE_POLL):
+    /// a room controller's heating demand (`H`) is an output, not a state,
+    /// so the event stream never carries it.
+    pub poll: Vec<String>,
+    pub poll_interval: Duration,
     /// SHA-256 (hex) of the Miniserver's public key. Without it the first
     /// key seen is trusted and remembered in the token file.
     pub key_pin: Option<String>,
@@ -90,14 +95,16 @@ impl LoxoneConfig {
                 .into(),
             overrides,
             key_pin: var("LOXONE_KEY_SHA256").map(|k| normalize_fingerprint(&k)),
-            track: var("LOXONE_TRACK")
-                .map(|t| {
-                    t.split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|u| !u.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            track: var("LOXONE_TRACK").map(|t| list(&t)).unwrap_or_default(),
+            poll: var("LOXONE_POLL").map(|t| list(&t)).unwrap_or_default(),
+            poll_interval: match var("LOXONE_POLL_SECONDS") {
+                Some(v) => {
+                    Duration::from_secs(v.parse::<u64>().ok().filter(|s| *s >= 10).ok_or_else(
+                        || format!("LOXONE_POLL_SECONDS {v}: whole seconds, at least 10"),
+                    )?)
+                }
+                None => Self::defaults().poll_interval,
+            },
             ..Self::defaults()
         }))
     }
@@ -111,12 +118,46 @@ impl LoxoneConfig {
             overrides: HashMap::new(),
             key_pin: None,
             track: Vec::new(),
+            poll: Vec::new(),
+            poll_interval: Duration::from_secs(300),
             keepalive: Duration::from_secs(60),
             silence: Duration::from_secs(150),
             request_timeout: Duration::from_secs(20),
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(300),
         }
+    }
+}
+
+/// A comma or whitespace separated list.
+fn list(t: &str) -> Vec<String> {
+    t.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The outputs of a polled block that are recorded: a room controller's
+/// heating demand and its mode, target and boost (the rest are cooling and
+/// per-circuit splits).
+const POLLED_OUTPUTS: [&str; 8] = ["H", "HC", "HCm", "ϑt", "Om", "Os", "Boost", "Error"];
+
+/// The series of one recorded output of a polled block.
+fn output_meta(
+    uuid: &str,
+    output: &str,
+    info: Option<&haus_core::loxone::ControlInfo>,
+) -> SeriesMeta {
+    SeriesMeta {
+        key: SeriesKey::new(Source::Loxone, uuid, output),
+        quantity: Quantity::Heating,
+        unit: if output == "ϑt" {
+            "°C".into()
+        } else {
+            String::new()
+        },
+        name: format!("{} {output}", info.map_or(uuid, |i| i.name.as_str())),
+        room: info.and_then(|i| i.room.clone()),
     }
 }
 
@@ -646,12 +687,52 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
     for u in &res.unresolved {
         tracing::warn!("Loxone: unmapped series {u}");
     }
+    // Polled blocks: uuid -> the series of each recorded output (an imported
+    // series keeps its metadata, so its history continues).
+    let mut polled: HashMap<LoxUuid, Vec<(String, SeriesMeta)>> = HashMap::new();
+    for entry in &cfg.poll {
+        let Ok(u) = LoxUuid::parse(entry) else {
+            tracing::warn!("Loxone: LOXONE_POLL {entry} is not a uuid");
+            continue;
+        };
+        let id = u.to_string();
+        let info = describe_control(&structure, &id);
+        if info.is_none() {
+            tracing::warn!("Loxone: polled block {id} is not in the structure file");
+        }
+        let outputs = POLLED_OUTPUTS
+            .iter()
+            // A field the map names (retired, or fed by a state) is not
+            // also written by the poll.
+            .filter(|o| !cfg.overrides.contains_key(&format!("{id}/{o}")))
+            .map(|o| {
+                let key = (id.clone(), o.to_string());
+                let meta = wanted_meta
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| output_meta(&id, o, info.as_ref()));
+                (o.to_string(), meta)
+            })
+            .collect();
+        polled.insert(u, outputs);
+    }
     // What warnings may judge: only series that get live values.
     *state
         .loxone_followed
         .write()
-        .unwrap_or_else(|e| e.into_inner()) =
-        Some(res.states.values().flatten().cloned().collect());
+        .unwrap_or_else(|e| e.into_inner()) = Some(
+        res.states
+            .values()
+            .flatten()
+            .cloned()
+            .chain(
+                polled
+                    .values()
+                    .flatten()
+                    .map(|(_, m)| (m.key.source_id.clone(), m.key.field.clone())),
+            )
+            .collect(),
+    );
     if let Some(hint) = rights_hint(&structure, &wanted, &res.unresolved, &cfg.user) {
         tracing::warn!("{hint}");
     }
@@ -669,6 +750,10 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
     keepalive.tick().await;
     let mut refresh_check = tokio::time::interval(Duration::from_secs(3600));
     refresh_check.tick().await;
+    // The first poll goes out at once; outputs are stored when they change
+    // (and once per connection), like the Miniserver's own value events.
+    let mut poll = tokio::time::interval(cfg.poll_interval);
+    let mut last_output: HashMap<(LoxUuid, String), f64> = HashMap::new();
     loop {
         let silent_at = c.last_rx + cfg.silence;
         tokio::select! {
@@ -702,7 +787,24 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
                     }
                 }
                 Msg::Text(t) => {
-                    if let Ok(r) = Response::parse(&t) {
+                    if let Some((u, outputs)) = parse_io_all(&t).filter(|(u, _)| polled.contains_key(u)) {
+                        let ts_ms = chrono::Utc::now().timestamp_millis();
+                        let items: Vec<Item> = polled[&u]
+                            .iter()
+                            .filter_map(|(name, meta)| {
+                                let value = outputs.iter().find(|(n, _)| n == name)?.1;
+                                let last = last_output.insert((u, name.clone()), value);
+                                (last != Some(value)).then(|| Item { meta: meta.clone(), ts_ms, value })
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            let ingest = state.ingest.clone();
+                            timeout(cfg.silence, run_blocking(move || ingest.ingest(&items)))
+                                .await
+                                .map_err(|_| "storing Loxone outputs timed out")??;
+                            c.last_rx = tokio::time::Instant::now();
+                        }
+                    } else if let Ok(r) = Response::parse(&t) {
                         if r.code != 200 {
                             tracing::warn!("Loxone: {} answered {}", r.control.split('/').take(3).collect::<Vec<_>>().join("/"), r.code);
                         }
@@ -749,6 +851,11 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
                 Msg::Keepalive | Msg::Binary(..) => {}
             },
             _ = keepalive.tick() => c.send(&Cmd::Keepalive, None).await?,
+            _ = poll.tick(), if !polled.is_empty() => {
+                for u in polled.keys() {
+                    c.send(&Cmd::IoAll(*u), None).await?;
+                }
+            }
             _ = refresh_check.tick() => {
                 // Refreshing needs request/response, which would interleave
                 // with events; reconnect instead, the setup refreshes it.
@@ -1097,6 +1204,19 @@ pub(crate) mod tests {
                         After::Stay => {}
                     }
                 }
+                ["jdev", "sps", "io", u, "all"] => {
+                    // A room controller's outputs, shaped like the Miniserver's.
+                    let body = format!(
+                        r#"{{"LL": {{ "control": "dev/sps/io/{u}/all", "value": "7.000", "Code": "200",
+    "output0": {{ "name": "H", "nr": 1, "value": 7.000}},
+    "output13": {{ "name": "HCm", "nr": 14, "value": 1.000}},
+    "output15": {{ "name": "TxErr", "nr": 16, "value": ""}},
+    "output16": {{ "name": "ϑt", "nr": 17, "value": 19.500}},
+    "output19": {{ "name": "Boost", "nr": 20, "value": 1}}
+}}}}"#
+                    );
+                    send_text(ws, body).await;
+                }
                 ["keepalive"] => {
                     ws.send(Message::Binary(Header::encode(6, 0).to_vec().into()))
                         .await
@@ -1142,6 +1262,8 @@ pub(crate) mod tests {
             overrides: HashMap::from([(format!("{ROOM}/HCm"), "tempTarget".to_string())]),
             key_pin: None,
             track: Vec::new(),
+            poll: Vec::new(),
+            poll_interval: Duration::from_millis(100),
             keepalive: Duration::from_millis(100),
             silence: Duration::from_millis(400),
             request_timeout: Duration::from_secs(5),
@@ -1586,6 +1708,60 @@ pub(crate) mod tests {
         assert!(!followed.contains(&(ROOM.to_string(), "HCm".to_string())));
         assert!(followed.contains(&(ROOM.to_string(), "tempTarget".to_string())));
         assert_eq!(followed.len(), 4);
+        let _ = std::fs::remove_file(&token_file);
+    }
+
+    // rivet: verifies REQ-LOX-007
+    #[tokio::test(flavor = "current_thread")]
+    async fn polled_outputs_are_recorded_when_they_change() {
+        let _serial = crate::state::tests::serial().await;
+        let fake = Fake::new(After::Stay).await;
+        let url = serve(fake.clone()).await;
+        let st = lox_state("lox-poll");
+        let token_file = tmp_file("poll");
+        let mut cfg = config(url, PASSWORD, token_file.clone());
+        cfg.poll = vec![ROOM.to_uppercase()];
+        let task = tokio::spawn(run_loxone_connection(st.clone(), cfg));
+        let has = |f: &str| {
+            st.ingest
+                .store()
+                .series_id(&SeriesKey::new(Source::Loxone, ROOM, f))
+                .unwrap()
+                .is_some()
+        };
+        wait_for("the polled outputs", || {
+            has("H")
+                && has("ϑt")
+                && points(&st, ROOM, "H") == vec![7.0]
+                && points(&st, ROOM, "ϑt") == vec![19.5]
+        })
+        .await;
+        // Several more polls: an unchanged output is not stored again.
+        wait_for("more polls", || {
+            fake.received()
+                .iter()
+                .filter(|c| *c == &format!("jdev/sps/io/{ROOM}/all"))
+                .count()
+                >= 4
+        })
+        .await;
+        task.abort();
+        assert_eq!(points(&st, ROOM, "H"), vec![7.0]);
+        assert_eq!(points(&st, ROOM, "Boost"), vec![1.0]);
+        // The map feeds HCm from a state: the poll leaves it alone.
+        assert!(!points(&st, ROOM, "HCm").contains(&1.0));
+        let metas = st.ingest.store().series().unwrap();
+        let t = metas
+            .iter()
+            .find(|(_, m)| m.key.source_id == ROOM && m.key.field == "ϑt")
+            .unwrap();
+        assert_eq!(
+            (t.1.quantity, t.1.unit.as_str()),
+            (haus_core::store::Quantity::Heating, "°C")
+        );
+        let followed = st.loxone_followed.read().unwrap().clone().unwrap();
+        assert!(followed.contains(&(ROOM.to_string(), "H".to_string())));
+        assert!(!followed.contains(&(ROOM.to_string(), "TxErr".to_string())));
         let _ = std::fs::remove_file(&token_file);
     }
 

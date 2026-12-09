@@ -354,6 +354,29 @@ impl Response {
     }
 }
 
+/// The numeric outputs of a `jdev/sps/io/{uuid}/all` answer, by output
+/// name (`H`, `ϑt`, ...), with the block's uuid. `None` for any other
+/// message. Text outputs (`TxErr`, `API`) are left out.
+pub fn parse_io_all(text: &str) -> Option<(LoxUuid, Vec<(String, f64)>)> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let ll = v["LL"].as_object()?;
+    let control = ll.get("control")?.as_str()?;
+    let rest = control
+        .strip_prefix("jdev/sps/io/")
+        .or_else(|| control.strip_prefix("dev/sps/io/"))?;
+    let uuid = LoxUuid::parse(rest.strip_suffix("/all")?).ok()?;
+    let mut out = Vec::new();
+    for (k, o) in ll {
+        if !k.starts_with("output") {
+            continue;
+        }
+        if let (Some(name), Some(value)) = (o["name"].as_str(), o["value"].as_f64()) {
+            out.push((name.to_string(), value));
+        }
+    }
+    Some((uuid, out))
+}
+
 /// The hash algorithm `getkey2` names for a user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashAlg {
@@ -444,6 +467,10 @@ pub enum Cmd {
     EnableStatusUpdates,
     /// `keepalive`
     Keepalive,
+    /// `jdev/sps/io/{uuid}/all`: read a block's outputs (a room controller's
+    /// heating demand is not among its states). The suffix is fixed, so no
+    /// form of this command can set a value.
+    IoAll(LoxUuid),
 }
 
 impl fmt::Debug for Cmd {
@@ -453,7 +480,7 @@ impl fmt::Debug for Cmd {
 }
 
 /// Command names, in [`Cmd`] order: the allow-list a test pins.
-pub const ALLOWED_COMMANDS: [&str; 9] = [
+pub const ALLOWED_COMMANDS: [&str; 10] = [
     "jdev/sys/getPublicKey",
     "jdev/sys/keyexchange/",
     "jdev/sys/getkey2/",
@@ -463,6 +490,7 @@ pub const ALLOWED_COMMANDS: [&str; 9] = [
     "data/LoxAPP3.json",
     "jdev/sps/enablebinstatusupdate",
     "keepalive",
+    "jdev/sps/io/",
 ];
 
 impl Cmd {
@@ -478,6 +506,7 @@ impl Cmd {
             Cmd::StructureFile => ALLOWED_COMMANDS[6],
             Cmd::EnableStatusUpdates => ALLOWED_COMMANDS[7],
             Cmd::Keepalive => ALLOWED_COMMANDS[8],
+            Cmd::IoAll(_) => ALLOWED_COMMANDS[9],
         }
     }
 
@@ -498,6 +527,7 @@ impl Cmd {
                 self.name().to_string()
             }
             Cmd::KeyExchange(k) => format!("{}{}", self.name(), k),
+            Cmd::IoAll(u) => format!("{}{u}/all", self.name()),
             Cmd::GetKey2 { user } => format!("{}{}", self.name(), enc(user)),
             Cmd::GetJwt {
                 hash,
@@ -1006,13 +1036,24 @@ mod tests {
             Cmd::StructureFile,
             Cmd::EnableStatusUpdates,
             Cmd::Keepalive,
+            Cmd::IoAll(LoxUuid::parse("13bf5ee3-0171-a4f6-ffff196db5c1dff3").unwrap()),
         ];
         let names: Vec<&str> = all.iter().map(Cmd::name).collect();
         assert_eq!(names, ALLOWED_COMMANDS.to_vec());
         for c in &all {
             let t = c.text();
             assert!(t.starts_with(c.name()), "{t}");
-            assert!(!t.contains("sps/io"), "a state-changing command: {t}");
+            // The only io command reads all outputs of one block: setting a
+            // value (`jdev/sps/io/{uuid}/{value}`) is not representable.
+            if let Some(rest) = t.strip_prefix("jdev/sps/io/") {
+                let uuid = rest.strip_suffix("/all").expect("io command ends in /all");
+                LoxUuid::parse(uuid).expect("only a uuid before /all");
+            }
+            assert_eq!(
+                t.matches("sps/io").count(),
+                t.starts_with("jdev/sps/io/") as usize,
+                "{t}"
+            );
             // Debug never shows a secret.
             assert!(!format!("{c:?}").contains('H'), "{c:?}");
             assert_eq!(c.must_encrypt(), t.contains('H'), "{t}");
@@ -1162,5 +1203,43 @@ mod tests {
         assert!(r
             .states
             .contains_key(&LoxUuid::parse("1d000000-0000-0001-ffff000000000003").unwrap()));
+    }
+
+    /// Shaped like a Miniserver's answer (whitespace, number forms, text
+    /// outputs, special states); the uuids and values are invented.
+    const IO_ALL: &str = r#"{"LL": { "control": "dev/sps/io/1d000000-0000-0001-ffff000000000001/all", "value": "7.000", "Code": "200",
+    "output0": { "name": "H", "nr": 1, "value": 7.000},
+    "output1": { "name": "C", "nr": 2, "value": 0.000},
+    "output12": { "name": "Shd", "nr": 13, "value": 0},
+    "output15": { "name": "TxErr", "nr": 16, "value": ""},
+    "output16": { "name": "ϑt", "nr": 17, "value": 19.500},
+    "output19": { "name": "Boost", "nr": 20, "value": 1},
+    "SpecialState0": { "uuid": "1d000000-0000-0009-ffff000000000001", "nr": 1, "value": 0.000},
+    "SpecialState1": { "uuid": "1d000000-0000-0009-ffff000000000002", "nr": 2, "value": "TextValue, not Implemented"}
+}}"#;
+
+    #[test]
+    fn a_blocks_outputs_are_read_by_name() {
+        let (uuid, out) = parse_io_all(IO_ALL).unwrap();
+        assert_eq!(uuid.to_string(), "1d000000-0000-0001-ffff000000000001");
+        assert_eq!(
+            out,
+            vec![
+                ("H".to_string(), 7.0),
+                ("C".to_string(), 0.0),
+                ("Shd".to_string(), 0.0),
+                ("ϑt".to_string(), 19.5),
+                ("Boost".to_string(), 1.0),
+            ]
+        );
+        // Over the websocket the control may carry the j prefix.
+        let j = IO_ALL.replace("\"dev/sps/io/", "\"jdev/sps/io/");
+        assert_eq!(parse_io_all(&j).unwrap().1.len(), 5);
+        // Anything else is not an io answer.
+        assert!(parse_io_all(
+            r#"{"LL":{"control":"jdev/sps/enablebinstatusupdate","Code":"200","value":"1"}}"#
+        )
+        .is_none());
+        assert!(parse_io_all("not json").is_none());
     }
 }
