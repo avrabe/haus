@@ -234,7 +234,7 @@ artifacts:
   - id: REQ-LOX-006
     type: requirement
     title: Named states of a Loxone control can be followed
-    status: implemented
+    status: verified
     release: v0.7.2
     description: >
       A LOXONE_TRACK entry `uuid/state` follows one named state of a control
