@@ -254,7 +254,7 @@ artifacts:
   - id: REQ-LOX-007
     type: requirement
     title: A room controller's heating demand is recorded
-    status: implemented
+    status: verified
     release: v0.7.2
     description: >
       For the blocks listed in LOXONE_POLL, haus reads the outputs with the
