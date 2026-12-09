@@ -706,6 +706,7 @@ pub const RETIRED: &str = "-";
 /// * `overrides["{uuid}/{field}"]` names a state of that control (`"tempActual"`)
 ///   or a state UUID directly; it wins.
 /// * Field `Default` is the control's `value` state, else its only state.
+/// * Any other field that names a state of the control maps to it.
 /// * A wanted uuid that is itself a state UUID maps to that state.
 pub fn resolve_states(
     structure: &Value,
@@ -772,7 +773,9 @@ pub fn resolve_states(
                 })
             })
         } else {
-            None
+            // A field that is a state name of the control (LOXONE_TRACK
+            // `uuid/state`) maps to that state.
+            pick(field)
         }
         .or_else(|| (field == "Default" && state_uuids.contains_key(&u)).then(|| u.clone()));
 

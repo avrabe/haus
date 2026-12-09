@@ -231,6 +231,26 @@ artifacts:
       - type: traces-to
         target: REQ-LOX-001
 
+  - id: REQ-LOX-006
+    type: requirement
+    title: Named states of a Loxone control can be followed
+    status: verified
+    release: v0.7.2
+    description: >
+      A LOXONE_TRACK entry `uuid/state` follows one named state of a control
+      that has many (a room controller's operatingMode, activeMode or
+      tempTarget), as its own series. tempActual is room air; every other
+      state is a heating state with °C for temperatures, so targets and modes
+      never stand in for the room's air temperature. Needed to watch the
+      floor heating's controllers: in December 2026 the heating was switched
+      off in Loxone for a week and nothing in haus showed it.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-LOX-005
+
   - id: REQ-HEALTH-001
     type: requirement
     title: /health reports every source

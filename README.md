@@ -37,7 +37,7 @@ LORIOT_WS_TOKEN=... BIND=127.0.0.1 PORT=3000 ./haus
 | `LOXONE_USER`, `LOXONE_PASSWORD` | (required with `LOXONE_URL`) | a Miniserver user; read only from the environment |
 | `LOXONE_TOKEN_FILE` | `loxone-token.json`          | where the Miniserver token is kept (written with mode 0600) |
 | `LOXONE_MAP`      | (none)                         | JSON `{"<control uuid>/<field>": "<state name or state uuid>"}` for fields other than `Default`; `"-"` retires a series (its history stays, it is not followed live and not reported as unmapped) |
-| `LOXONE_TRACK`    | (none)                         | control UUIDs, comma separated, to follow live without imported history; name, room and kind come from the Miniserver's structure file |
+| `LOXONE_TRACK`    | (none)                         | control UUIDs, comma separated, to follow live without imported history; name, room and kind come from the Miniserver's structure file. `uuid/state` follows one named state of a control with many (a room controller's `operatingMode` or `tempTarget`) |
 | `LOXONE_KEY_SHA256` | (trust on first use)         | SHA-256 of the Miniserver's public key; a different key is refused before any login |
 | `HAUS_NAV`, `HAUS_NAV_SELF` | (none) | a home link and app switcher in the page header: a nav v1 JSON file (`{"version": 1, "home": {"name", "url"}, "apps": [{"id", "name", "url", "desc"}]}`, contract as in warte's `warte docs nav`) and haus's own id in it. Set both or neither; a file that fails the contract stops startup |
 | `BIND`            | `HOST`, else `0.0.0.0`         | listen address, e.g. `127.0.0.1` behind a reverse proxy |
