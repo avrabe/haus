@@ -50,7 +50,11 @@ Environment:
   HAUS_WARNINGS    optional JSON file with warning thresholds and per-room
                    settings (outdoor, frost_c, mould_rh, cold_c, warm_c)
   LOXONE_TRACK     control uuids (comma separated) to follow live although no
-                   history was imported; name and room come from the Miniserver
+                   history was imported; name and room come from the Miniserver;
+                   uuid/state follows one named state (tempTarget, operatingMode)
+  LOXONE_POLL      block uuids (comma separated) whose outputs are read every
+                   LOXONE_POLL_SECONDS (default 300): a room controller's
+                   heating demand H, target and mode
   HAUS_BASE_PATH   path prefix behind a reverse proxy that keeps it, e.g. /haus:
                    every route and link is served under it (default none)
   HAUS_NAV, HAUS_NAV_SELF   optional home link and app switcher: a nav v1

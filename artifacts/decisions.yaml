@@ -297,7 +297,10 @@ artifacts:
     release: v0.4.0
     description: >
       Every command the Loxone client can send is a constant in one list
-      (key exchange, token, enable status updates, keep-alive, refresh);
+      (key exchange, token, enable status updates, keep-alive, refresh, and
+      reading one block's outputs with jdev/sps/io/{uuid}/all, whose only
+      argument is a parsed uuid and whose suffix is fixed, so no form of it
+      sets a value);
       credentials are read from the environment once and held in a type
       without Debug or Display output.
     fields:
@@ -351,6 +354,8 @@ artifacts:
         target: REQ-LOX-005
       - type: satisfies
         target: REQ-LOX-006
+      - type: satisfies
+        target: REQ-LOX-007
 
   - id: DD-014
     type: design-decision

@@ -251,6 +251,29 @@ artifacts:
       - type: traces-to
         target: REQ-LOX-005
 
+  - id: REQ-LOX-007
+    type: requirement
+    title: A room controller's heating demand is recorded
+    status: verified
+    release: v0.7.2
+    description: >
+      For the blocks listed in LOXONE_POLL, haus reads the outputs with the
+      read-only command jdev/sps/io/{uuid}/all every LOXONE_POLL_SECONDS
+      (default 300) over its authenticated connection, and records the
+      heating demand H (0-10), HC, HCm, the target ϑt, Om, Os, Boost and
+      Error, each when it changes. A room controller's heating demand is an
+      output, not a state, so the event stream never carries it; it is what
+      switches the floor-heating pump (pump on while any floor room's H is
+      above 0). A field the Loxone map names (retired or fed by a state) is
+      not written by the poll; an imported series of the same field keeps
+      its history.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-LOX-001
+
   - id: REQ-HEALTH-001
     type: requirement
     title: /health reports every source
