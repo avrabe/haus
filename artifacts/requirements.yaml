@@ -274,6 +274,24 @@ artifacts:
       - type: traces-to
         target: REQ-LOX-001
 
+  - id: REQ-LOX-008
+    type: requirement
+    title: Only series that lost their Loxone state are reported unmapped
+    status: implemented
+    release: v0.8.0
+    description: >
+      At the start of a Miniserver session haus names each stored Loxone
+      series that no state feeds. Series haus feeds itself, the outside
+      temperature from the weather table and the polled outputs of
+      LOXONE_POLL, are not looked up as states and not reported, so a line
+      in the log means a control that is really gone or not visible.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: traces-to
+        target: REQ-LOX-001
+
   - id: REQ-HEALTH-001
     type: requirement
     title: /health reports every source

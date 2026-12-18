@@ -356,6 +356,8 @@ artifacts:
         target: REQ-LOX-006
       - type: satisfies
         target: REQ-LOX-007
+      - type: satisfies
+        target: REQ-LOX-008
 
   - id: DD-014
     type: design-decision
