@@ -666,27 +666,6 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
         .await
         .map_err(|e| e.to_string())?
     };
-    let wanted: Vec<(String, String)> = wanted_meta.keys().cloned().collect();
-    let res = resolve_states(&structure, &wanted, &cfg.overrides);
-    // The Loxone Weather Service, when the Miniserver has one: its "actual"
-    // state carries the current weather for the house view (REQ-UI-012).
-    let weather = weather_server(&structure);
-    match &weather {
-        Some(w) => tracing::info!(
-            "Loxone: weather service found ({} weather types)",
-            w.type_texts.len()
-        ),
-        None => tracing::info!("Loxone: no weather service in the structure file"),
-    }
-    tracing::info!(
-        "Loxone: {} of {} series mapped to states, {} retired",
-        res.states.values().map(Vec::len).sum::<usize>(),
-        wanted.len(),
-        res.retired.len()
-    );
-    for u in &res.unresolved {
-        tracing::warn!("Loxone: unmapped series {u}");
-    }
     // Polled blocks: uuid -> the series of each recorded output (an imported
     // series keeps its metadata, so its history continues).
     let mut polled: HashMap<LoxUuid, Vec<(String, SeriesMeta)>> = HashMap::new();
@@ -715,6 +694,41 @@ async fn session(state: &AppState, cfg: &LoxoneConfig) -> Result<(), BoxError> {
             })
             .collect();
         polled.insert(u, outputs);
+    }
+    // Series haus feeds itself (the weather table, the poll) need no state.
+    let self_fed: std::collections::HashSet<(String, String)> = polled
+        .values()
+        .flatten()
+        .map(|(_, m)| (m.key.source_id.clone(), m.key.field.clone()))
+        .chain([(
+            crate::weather::OUTSIDE_ID.to_string(),
+            crate::weather::OUTSIDE_FIELD.to_string(),
+        )])
+        .collect();
+    let wanted: Vec<(String, String)> = wanted_meta
+        .keys()
+        .filter(|k| !self_fed.contains(k))
+        .cloned()
+        .collect();
+    let res = resolve_states(&structure, &wanted, &cfg.overrides);
+    // The Loxone Weather Service, when the Miniserver has one: its "actual"
+    // state carries the current weather for the house view (REQ-UI-012).
+    let weather = weather_server(&structure);
+    match &weather {
+        Some(w) => tracing::info!(
+            "Loxone: weather service found ({} weather types)",
+            w.type_texts.len()
+        ),
+        None => tracing::info!("Loxone: no weather service in the structure file"),
+    }
+    tracing::info!(
+        "Loxone: {} of {} series mapped to states, {} retired",
+        res.states.values().map(Vec::len).sum::<usize>(),
+        wanted.len(),
+        res.retired.len()
+    );
+    for u in &res.unresolved {
+        tracing::warn!("Loxone: unmapped series {u}");
     }
     // What warnings may judge: only series that get live values.
     *state
@@ -1762,6 +1776,52 @@ pub(crate) mod tests {
         let followed = st.loxone_followed.read().unwrap().clone().unwrap();
         assert!(followed.contains(&(ROOM.to_string(), "H".to_string())));
         assert!(!followed.contains(&(ROOM.to_string(), "TxErr".to_string())));
+        let _ = std::fs::remove_file(&token_file);
+    }
+
+    // rivet: verifies REQ-LOX-008
+    #[tokio::test(flavor = "current_thread")]
+    async fn series_haus_feeds_itself_are_not_reported_unmapped() {
+        let _serial = crate::state::tests::serial().await;
+        let logs = global_logs();
+        let fake = Fake::new(After::Stay).await;
+        let url = serve(fake.clone()).await;
+        let st = lox_state("lox-unmapped");
+        let token_file = tmp_file("unmapped");
+        // As after a restart: the weather and the polled series exist
+        // already, and so does one whose control is gone.
+        const GONE: &str = "0fffffff-0001-0002-ffff000000000000";
+        for (id, field) in [
+            (crate::weather::OUTSIDE_ID, crate::weather::OUTSIDE_FIELD),
+            (ROOM, "H"),
+            (GONE, "Default"),
+        ] {
+            st.ingest
+                .store()
+                .ensure_series(&SeriesMeta {
+                    key: SeriesKey::new(Source::Loxone, id, field),
+                    quantity: Quantity::Other,
+                    unit: String::new(),
+                    name: "x".into(),
+                    room: None,
+                })
+                .unwrap();
+        }
+        let start = logs.0.lock().unwrap().len();
+        let mut cfg = config(url, PASSWORD, token_file.clone());
+        cfg.poll = vec![ROOM.to_string()];
+        let task = tokio::spawn(run_loxone_connection(st.clone(), cfg));
+        wait_for("a polled value", || points(&st, ROOM, "H") == vec![7.0]).await;
+        task.abort();
+
+        let log = String::from_utf8(logs.0.lock().unwrap()[start..].to_vec()).unwrap();
+        let unmapped: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("unmapped series"))
+            .collect();
+        // Only the series that really lost its control is named.
+        assert_eq!(unmapped.len(), 1, "{unmapped:?}");
+        assert!(unmapped[0].contains(GONE), "{unmapped:?}");
         let _ = std::fs::remove_file(&token_file);
     }
 
